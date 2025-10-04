@@ -494,7 +494,7 @@ training_args = TrainingArguments(
     remove_unused_columns=False,
     dataloader_pin_memory=False if device == "mps" else True,  
     dataloader_num_workers=0 if device == "mps" else 2,  
-    max_steps=178360,  # Extended: 28360 + 50000 = 78360 total steps
+    max_steps=278360,  
     save_total_limit=5,  
     warmup_steps=200,  
     lr_scheduler_type="cosine", 
@@ -528,7 +528,7 @@ print("=== END DEBUG ===\n")
 
 trainer = MTPTrainer(
     optimizer_type='muonclip',  
-    starting_step=78360,  # Start from the latest checkpoint
+    starting_step=203000,  # Start from the latest checkpoint
     load_optimizer_state=False, 
     model=model,
     args=training_args,
