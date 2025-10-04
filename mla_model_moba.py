@@ -12,6 +12,34 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 MOBA_AVAILABLE = True
 
 
+class LightningIndexer(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.n_embd = config.n_embd
+        self.indexer_heads = 4 
+        self.indexer_dim = 32 
+
+        # Projections for the indexer's own Q, K, and weights (w)
+        self.q_proj = nn.Linear(self.n_embd, self.indexer_heads * self.indexer_dim, bias=False)
+        self.k_proj = nn.Linear(self.n_embd, self.indexer_heads * self.indexer_dim, bias=False)
+        self.w_proj = nn.Linear(self.n_embd, self.indexer_heads, bias=False)
+
+    def forward(self, x):
+        B, T, C = x.shape
+        q_I = self.q_proj(x).view(B, T, self.indexer_heads, self.indexer_dim)
+        k_I = self.k_proj(x).view(B, T, self.indexer_heads, self.indexer_dim)
+        w_I = self.w_proj(x).view(B, T, self.indexer_heads)
+
+       # (B, T_q, H, D) @ (B, T_k, H, D) -> (B, H, T_q, T_k)
+        scores = torch.einsum('bqhd,bkhd->bhqk', q_I, k_I)
+        scores = F.relu(scores) # Use ReLU activation [cite: 16]
+
+        # Apply the learned weights and sum across heads to get the final index score
+        weighted_scores = scores * w_I.transpose(1, 2).unsqueeze(-1)
+        index_scores = torch.sum(weighted_scores, dim=1) 
+        
+        return index_scores
+
 class RMSNorm(nn.Module):
     def __init__(self, ndim, eps: float = 1e-5):
         super().__init__()
@@ -19,9 +47,6 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(ndim))
 
     def _norm(self, x):
-        """
-        Applying RMS Normalization. Calculation is done in float32 for stability.
-        """
         return (x * torch.rsqrt(x.to(torch.float32).pow(2).mean(-1, keepdim=True) + self.eps)).to(x.dtype)
 
     def forward(self, x):
@@ -47,8 +72,6 @@ class MLASelfAttentionWithMoBA(nn.Module):
         # MoBA configuration
         self.attn_implementation = getattr(config, 'attn_implementation', 'flash_attention_2')
         self.use_moba = 'moba' in self.attn_implementation if hasattr(config, 'attn_implementation') else False
-        
-        # Standard MLA projections
         self.q_down_proj = nn.Linear(self.n_embd, self.n_head * self.d_latent, bias=config.bias)
         self.k_down_proj = nn.Linear(self.n_embd, self.n_head * self.d_latent, bias=config.bias)
         self.v_down_proj = nn.Linear(self.n_embd, self.n_head * self.d_latent, bias=config.bias)
@@ -283,10 +306,40 @@ class Block(nn.Module):
         self.attn = MLASelfAttention(config)
         self.ln_2 = RMSNorm(config.n_embd) 
         self.mlp = MixtureOfExperts(config)
+        
+        # DSA Lightning Indexer integration
+        self.dsa_lightning_enabled = config.dsa_lightning_enabled
+        if self.dsa_lightning_enabled:
+            self.lightning_indexer = LightningIndexer(config)
+            print("✓ DSA Lightning Indexer enabled for this block")
     
     def forward(self, x, past_kv=None):
+        # Standard attention forward pass
         attn_output, present_kv = self.attn(self.ln_1(x), past_kv=past_kv)
         x = x + attn_output
+        
+        # Apply Lightning Indexer if enabled (on top of MoBA model)
+        if self.dsa_lightning_enabled:
+            # Apply lightning indexer to the attention output
+            index_scores = self.lightning_indexer(x)  # Shape: (B, T, T)
+            
+            # Use index scores to modulate the residual connection
+            # Apply a learnable scaling based on the indexer scores
+            B, T, C = x.shape
+            
+            # Get attention weights from the last token to all tokens (autoregressive)
+            current_pos_scores = index_scores[:, -1, :].unsqueeze(-1)  # (B, T, 1)
+            
+            # Normalize scores to create attention weights
+            attn_weights = F.softmax(current_pos_scores.squeeze(-1), dim=-1).unsqueeze(-1)  # (B, T, 1)
+            
+            # Apply weighted combination of all positions
+            lightning_context = torch.sum(x * attn_weights, dim=1, keepdim=True)  # (B, 1, C)
+            
+            # Add lightning context to the current position
+            x[:, -1:, :] = x[:, -1:, :] + 0.1 * lightning_context  # Small scaling factor
+        
+        # Standard MLP forward pass
         mlp_output, _ = self.mlp(self.ln_2(x))
         x = x + mlp_output
         return x, present_kv
@@ -316,6 +369,9 @@ class GPTConfig:
     attn_implementation: str = "moba"  # Can be "flash_attention_2", "moba", "moba_naive"
     moba_chunk_size: int = 4096
     moba_topk: int = 12
+    
+    # DSA Lightning Indexer configuration
+    dsa_lightning_enabled: bool = False
 
     @property
     def n_layer(self):
@@ -346,6 +402,10 @@ class GPT(nn.Module):
 
         # Setup MoBA if requested
         setup_moba(config)
+        
+        # DSA Lightning Indexer setup
+        if config.dsa_lightning_enabled:
+            print("✓ DSA Lightning Indexer integration enabled globally")
 
         self.transformer = nn.ModuleDict(dict(
             wte = nn.Embedding(config.vocab_size, config.n_embd),
